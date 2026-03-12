@@ -40,6 +40,9 @@ public class HubDownloadTask: HubDownloadTaskProtocol, @unchecked Sendable, Coda
     // 重试相关
     internal var retryCount: Int = 0
     internal var lastError: Error?
+
+    // 错误信息（用于 UI 显示）
+    public internal(set) var errorMessage: String?
     
     public var progress: Progress {
         let p = Progress(totalUnitCount: totalUnitCount)

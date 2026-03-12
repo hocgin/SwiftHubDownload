@@ -87,15 +87,17 @@ public class HubDownloadManager: NSObject, @unchecked Sendable {
             guard let (task, _) = taskInfo else { return }
 
             // 立即处理文件（同步）
-            let success = self.processDownloadedFile(task: task, location: location)
+            let (success, errorMessage) = self.processDownloadedFile(task: task, location: location)
 
             // 然后异步更新状态
             self.queue.async {
                 if success {
                     task.status = .completed
+                    task.errorMessage = nil
                 } else {
                     task.status = .failed
                     task.resumeData = nil // 允许重试
+                    task.errorMessage = errorMessage
                 }
                 task.completionHandler?(task)
                 self.saveTasksImmediately()
@@ -156,6 +158,7 @@ public class HubDownloadManager: NSObject, @unchecked Sendable {
                         if task.status != .completed {
                             task.status = .failed
                             task.lastError = error
+                            task.errorMessage = "下载失败: \(error.localizedDescription)"
                             logger.error("Task \(task.fileName) failed after \(task.retryCount) attempts: \(error.localizedDescription)")
                         }
                         task.completionHandler?(task)
@@ -167,6 +170,7 @@ public class HubDownloadManager: NSObject, @unchecked Sendable {
                     if let httpResponse = downloadTask.response as? HTTPURLResponse,
                        !(200...299).contains(httpResponse.statusCode) {
                         task.status = .failed
+                        task.errorMessage = "HTTP 错误: \(httpResponse.statusCode)"
                         logger.error("HTTP Error: \(httpResponse.statusCode)")
                         task.completionHandler?(task)
                         self.saveTasksImmediately()
@@ -264,16 +268,16 @@ public class HubDownloadManager: NSObject, @unchecked Sendable {
 
     /// 立即处理下载的文件（同步）
     /// 必须在 didFinishDownloadingTo 回调中同步调用
-    /// - Returns: 是否成功处理文件
-    private func processDownloadedFile(task: HubDownloadTask, location: URL) -> Bool {
+    /// - Returns: (是否成功, 错误消息)
+    private func processDownloadedFile(task: HubDownloadTask, location: URL) -> (Bool, String?) {
         logger.info("Processing downloaded file, location: \(location.path)")
 
         // 首先检查临时文件是否存在
         var isDirectory: ObjCBool = false
         guard FileManager.default.fileExists(atPath: location.path, isDirectory: &isDirectory) else {
-            logger.error("Temporary download file does not exist: \(location.path)")
-            logger.error("File was already deleted by the system before we could process it")
-            return false
+            let errorMsg = "临时下载文件不存在，可能已被系统清理"
+            logger.error("\(errorMsg): \(location.path)")
+            return (false, errorMsg)
         }
 
         do {
@@ -294,13 +298,14 @@ public class HubDownloadManager: NSObject, @unchecked Sendable {
             // 尝试移动文件
             try FileManager.default.moveItem(at: location, to: task.destination)
             logger.info("Successfully moved file to: \(task.destination.path)")
-            return true
+            return (true, nil)
 
         } catch {
-            logger.error("Failed to move downloaded file: \(error.localizedDescription)")
+            let errorMsg = "文件移动失败: \(error.localizedDescription)"
+            logger.error("\(errorMsg)")
             logger.error("Source: \(location.path)")
             logger.error("Destination: \(task.destination.path)")
-            return false
+            return (false, errorMsg)
         }
     }
 

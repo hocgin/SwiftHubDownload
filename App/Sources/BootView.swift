@@ -84,9 +84,26 @@ struct DownloadTaskRow: View {
                     .font(.caption)
                     .foregroundColor(statusColor(viewModel.status))
             }
-            
+
             ProgressView(value: viewModel.progress)
-            
+
+            // 显示错误消息
+            if let errorMessage = viewModel.errorMessage, viewModel.status == .failed {
+                HStack {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .foregroundColor(.red)
+                        .font(.caption)
+                    Text(errorMessage)
+                        .font(.caption)
+                        .foregroundColor(.red)
+                        .lineLimit(2)
+                }
+                .padding(.vertical, 4)
+                .padding(.horizontal, 8)
+                .background(Color.red.opacity(0.1))
+                .cornerRadius(6)
+            }
+
             HStack {
                 Text(formatBytes(viewModel.completedUnitCount) + " / " + formatBytes(viewModel.totalUnitCount))
                     .font(.caption)

@@ -137,12 +137,14 @@ class DownloadTaskViewModel: ObservableObject, Identifiable {
     @Published var status: HubDownloadStatus = .waiting
     @Published var completedUnitCount: Int64 = 0
     @Published var totalUnitCount: Int64 = 0
+    @Published var errorMessage: String?
 
     init(task: HubDownloadTask) {
         self.task = task
         self.status = task.status
         self.completedUnitCount = task.completedUnitCount
         self.totalUnitCount = task.totalUnitCount
+        self.errorMessage = task.errorMessage
 
         // 使用 [weak self, weak task] 避免循环引用
         task.progressHandler = { [weak self, weak task] task in
@@ -165,6 +167,20 @@ class DownloadTaskViewModel: ObservableObject, Identifiable {
         }
     }
 
+    /// 处理状态更新（来自底层任务）
+    func update(from task: HubDownloadTask) {
+        // 只有当状态真正改变时才更新（避免覆盖乐观更新）
+        if task.status != self.status {
+            self.status = task.status
+        }
+        self.completedUnitCount = task.completedUnitCount
+        self.totalUnitCount = task.totalUnitCount
+        self.errorMessage = task.errorMessage
+        if task.totalUnitCount > 0 {
+            self.progress = Double(task.completedUnitCount) / Double(task.totalUnitCount)
+        }
+    }
+
     /// 暂停下载任务
     func pause() {
         // 乐观更新：立即更新 UI 状态，提供即时反馈
@@ -179,6 +195,7 @@ class DownloadTaskViewModel: ObservableObject, Identifiable {
         if task.status == .failed || task.status == .canceled {
             // 乐观更新：立即更新 UI 状态，提供即时反馈
             status = .running
+            errorMessage = nil // 清除错误消息
             // 清除可能存在的恢复数据，强制重新下载
             task.controlHandler?(.resume)
         } else {
@@ -210,16 +227,4 @@ class DownloadTaskViewModel: ObservableObject, Identifiable {
         task.resume()
     }
 
-    /// 处理状态更新（来自底层任务）
-    func update(from task: HubDownloadTask) {
-        // 只有当状态真正改变时才更新（避免覆盖乐观更新）
-        if task.status != self.status {
-            self.status = task.status
-        }
-        self.completedUnitCount = task.completedUnitCount
-        self.totalUnitCount = task.totalUnitCount
-        if task.totalUnitCount > 0 {
-            self.progress = Double(task.completedUnitCount) / Double(task.totalUnitCount)
-        }
-    }
 }
