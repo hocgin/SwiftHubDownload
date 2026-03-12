@@ -1,5 +1,8 @@
 import Foundation
 import Hub
+import OSLog
+
+let logger = Logger(subsystem: "com.swifthubdownload", category: "Manager")
 
 /// 模型下载管理器 (单例)
 public class HubDownloadManager: NSObject, @unchecked Sendable {
@@ -98,6 +101,10 @@ public class HubDownloadManager: NSObject, @unchecked Sendable {
                     }
                     task.completionHandler?(task)
                     self.saveTasks()
+                } else {
+                    // 任务成功完成
+                    // 注意：对于下载任务，主要逻辑（文件移动、状态更新）已在 didFinishDownloadingHandler 中处理
+                    logger.info("Task \(task.fileName) session completed successfully")
                 }
             }
         }
@@ -126,7 +133,7 @@ public class HubDownloadManager: NSObject, @unchecked Sendable {
             let data = try JSONEncoder().encode(Array(tasks.values))
             try data.write(to: persistenceURL)
         } catch {
-            print("Failed to save tasks: \(error)")
+            logger.error("Failed to save tasks: \(error)")
         }
     }
     
@@ -159,8 +166,9 @@ public class HubDownloadManager: NSObject, @unchecked Sendable {
                     tasks[task.url.absoluteString] = task
                 }
             }
+            logger.info("Loaded \(loadedTasks.count) tasks")
         } catch {
-            print("Failed to load tasks: \(error)")
+            logger.error("Failed to load tasks: \(error)")
         }
     }
     

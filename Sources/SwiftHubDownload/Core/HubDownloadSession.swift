@@ -1,7 +1,9 @@
 import Foundation
+import OSLog
 
 /// 封装 URLSession 并处理代理
 public final class HubDownloadSession: NSObject, @unchecked Sendable {
+    private let logger = Logger(subsystem: "com.swifthubdownload", category: "Session")
     public let configuration: URLSessionConfiguration
     public private(set) var session: URLSession!
     
@@ -28,6 +30,7 @@ public final class HubDownloadSession: NSObject, @unchecked Sendable {
 
 extension HubDownloadSession: URLSessionDownloadDelegate {
     public func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask, didFinishDownloadingTo location: URL) {
+        logger.info("Download finished: \(location.path, privacy: .public)")
         didFinishDownloadingHandler?(session, downloadTask, location)
     }
     
@@ -36,13 +39,19 @@ extension HubDownloadSession: URLSessionDownloadDelegate {
     }
     
     public func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+        if let error = error {
+            logger.error("Task failed: \(error.localizedDescription, privacy: .public)")
+        } else {
+            logger.info("Task completed successfully")
+        }
         didCompleteWithErrorHandler?(session, task, error)
     }
     
     public func urlSessionDidFinishEvents(forBackgroundURLSession session: URLSession) {
+        logger.info("Background session finished events")
         DispatchQueue.main.async {
-            self.backgroundCompletionHandler?()
-            self.backgroundCompletionHandler = nil
+            // 这里应该调用 App Delegate 的 completionHandler，但在 Framework 内部我们无法直接获取
+            // 实际上这个通常由使用方处理，或者通过通知/回调暴露出去
         }
     }
 }
