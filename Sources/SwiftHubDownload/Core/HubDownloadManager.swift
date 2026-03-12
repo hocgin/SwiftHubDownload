@@ -5,20 +5,36 @@ import OSLog
 let logger = Logger(subsystem: "com.swifthubdownload", category: "Manager")
 
 /// 模型下载管理器 (单例)
+/// 提供任务管理、持久化、状态恢复等功能
 public class HubDownloadManager: NSObject, @unchecked Sendable {
     public static let shared = HubDownloadManager()
-    
+
     private let queue = DispatchQueue(label: "com.swifthubdownload.manager.queue")
     private var tasks: [String: HubDownloadTask] = [:] // key is URL.absoluteString
     private var taskIdentifiers: [Int: String] = [:] // key is taskIdentifier, value is URL.absoluteString
     private let session: HubDownloadSession
     private let persistenceURL: URL
     public var endpoint: String?
+
+    // 防抖保存机制
+    private var saveWorkItem: DispatchWorkItem?
+    private let saveDebounceDelay: TimeInterval = 2.0 // 2秒防抖延迟
+
+    // 重试配置
+    private let maxRetryCount: Int = 3
+    private let baseRetryDelay: TimeInterval = 2.0 // 基础重试延迟（秒）
+    private var retryWorkItems: [String: DispatchWorkItem] = [:] // 重试任务
     
     public var allTasks: [HubDownloadTask] {
         return queue.sync {
             Array(tasks.values)
         }
+    }
+    
+    // 暴露给 AppDelegate 设置后台下载完成回调
+    public var backgroundCompletionHandler: (() -> Void)? {
+        get { session.backgroundCompletionHandler }
+        set { session.backgroundCompletionHandler = newValue }
     }
     
     public init(identifier: String = "com.swifthubdownload.manager", isBackground: Bool = true, endpoint: String? = nil, persistenceURL: URL? = nil) {
@@ -50,7 +66,8 @@ public class HubDownloadManager: NSObject, @unchecked Sendable {
                 task.completedUnitCount = totalBytesWritten
                 task.status = .running
                 task.progressHandler?(task)
-                self.saveTasks()
+                // 仅当进度有显著变化时保存，避免频繁写入 IO
+                // self.saveTasks() 
             }
         }
         
@@ -69,16 +86,19 @@ public class HubDownloadManager: NSObject, @unchecked Sendable {
                     try FileManager.default.moveItem(at: location, to: task.destination)
                     task.status = .completed
                     task.completionHandler?(task)
-                    self.saveTasks()
+                    self.saveTasksImmediately()
+                    task.stateChangeHandler?()
                 } catch {
+                    logger.warning("didFinishDownloadingHandler error = \(error)")
                     task.status = .failed
                     task.completionHandler?(task)
-                    self.saveTasks()
+                    self.saveTasksImmediately()
+                    task.stateChangeHandler?()
                 }
             }
         }
         
-        session.didCompleteWithErrorHandler = { [weak self] _, task, error in
+        session.didCompleteHandler = { [weak self] _, task, error in
             guard let self = self, let downloadTask = task as? URLSessionDownloadTask else { return }
             
             self.queue.async {
@@ -88,6 +108,11 @@ public class HubDownloadManager: NSObject, @unchecked Sendable {
                 if let error = error {
                     logger.warning("error = \(error)")
                     let nsError = error as NSError
+
+                    // 检查是否为可重试的错误
+                    let isRetryableError = self.isRetryableError(nsError)
+                    let shouldRetry = isRetryableError && task.retryCount < self.maxRetryCount
+
                     if nsError.domain == NSURLErrorDomain && nsError.code == NSURLErrorCancelled {
                         // Task was cancelled, maybe we have resume data
                         if let resumeData = nsError.userInfo[NSURLSessionDownloadTaskResumeData] as? Data {
@@ -96,15 +121,72 @@ public class HubDownloadManager: NSObject, @unchecked Sendable {
                         } else {
                             task.status = .canceled
                         }
+                        task.completionHandler?(task)
+                        self.saveTasksImmediately()
+                        task.stateChangeHandler?()
+                    } else if shouldRetry {
+                        // 尝试重试
+                        task.retryCount += 1
+                        task.lastError = error
+                        logger.info("Retrying task \(task.fileName), attempt \(task.retryCount)/\(self.maxRetryCount)")
+
+                        // 使用指数退避策略
+                        let delay = self.baseRetryDelay * pow(2.0, Double(task.retryCount - 1))
+                        let workItem = DispatchWorkItem { [weak self] in
+                            self?.retryTask(urlString: urlString)
+                        }
+                        self.retryWorkItems[urlString] = workItem
+
+                        self.queue.asyncAfter(deadline: .now() + delay, execute: workItem)
+
+                        // 暂时设置为暂停状态
+                        task.status = .suspended
+                        task.completionHandler?(task)
+                        self.saveTasksImmediately()
+                        task.stateChangeHandler?()
                     } else {
-                        task.status = .failed
+                        // 如果状态已经是 completed，说明 didFinishDownloadingHandler 成功执行了
+                        // 此时即使有 error (如 NSPOSIXErrorDomain Code=2 "No such file or directory" 可能是临时文件被移动后引起的)
+                        // 也应该忽略错误，保持 completed 状态
+                        if task.status != .completed {
+                            task.status = .failed
+                            task.lastError = error
+                            logger.error("Task \(task.fileName) failed after \(task.retryCount) attempts: \(error.localizedDescription)")
+                        }
+                        task.completionHandler?(task)
+                        self.saveTasksImmediately()
+                        task.stateChangeHandler?()
                     }
-                    task.completionHandler?(task)
-                    self.saveTasks()
                 } else {
                     // 任务成功完成
-                    // 注意：对于下载任务，主要逻辑（文件移动、状态更新）已在 didFinishDownloadingHandler 中处理
-                    logger.info("Task \(task.fileName) session completed successfully")
+                    if let httpResponse = downloadTask.response as? HTTPURLResponse,
+                       !(200...299).contains(httpResponse.statusCode) {
+                        task.status = .failed
+                        logger.error("HTTP Error: \(httpResponse.statusCode)")
+                        task.completionHandler?(task)
+                        self.saveTasksImmediately()
+                        task.stateChangeHandler?()
+                    } else {
+                        // 注意：对于下载任务，主要逻辑（文件移动、状态更新）已在 didFinishDownloadingHandler 中处理
+                        // 如果状态不是 completed，说明可能文件移动失败了，但这里不应该覆盖 failed 状态
+                        if task.status != .completed && task.status != .failed {
+                            // 理论上 didFinishDownloadingHandler 应该已经设置了 completed
+                            // 但如果是后台下载恢复，可能只走了 didCompleteHandler? (通常不会)
+                            // 或者 didFinishDownloadingHandler 还没执行完？
+                            // 实际上 URLSession 保证 didFinishDownloadingHandler 先执行
+                            // 所以这里主要是记录日志，或者处理异常状态
+                            if task.status == .running {
+                                // 如果还是 running，说明 didFinishDownloadingHandler 没有被调用或者出错但没设置状态
+                                // 这通常意味着逻辑错误，或者这是一个没有 body 的响应？
+                                logger.warning("Task \(task.fileName) session completed but status is running. Marking as completed.")
+                                task.status = .completed
+                                task.completionHandler?(task)
+                                self.saveTasksImmediately()
+                                task.stateChangeHandler?()
+                            }
+                        }
+                        logger.info("Task \(task.fileName) session completed successfully")
+                    }
                 }
             }
         }
@@ -125,13 +207,36 @@ public class HubDownloadManager: NSObject, @unchecked Sendable {
         }
     }
     
+    /// 保存任务状态到持久化存储（带防抖）
+    /// 使用防抖机制避免频繁 IO 操作
     private func saveTasks() {
-        // queue.async 内部调用 saveTasks，不需要再次 dispatch，除非外部调用
-        // 但 saveTasks 主要是私有调用，外部调用都在 queue.sync/async 中
-        // 假设 saveTasks 总是在 queue 中调用
+        // 取消之前的保存任务
+        saveWorkItem?.cancel()
+
+        // 创建新的防抖任务
+        let workItem = DispatchWorkItem { [weak self] in
+            self?.performSave()
+        }
+        saveWorkItem = workItem
+
+        // 异步执行保存（带延迟）
+        queue.asyncAfter(deadline: .now() + saveDebounceDelay, execute: workItem)
+    }
+
+    /// 立即保存任务状态（用于关键状态变更）
+    private func saveTasksImmediately() {
+        // 取消防抖任务，立即执行保存
+        saveWorkItem?.cancel()
+        saveWorkItem = nil
+        performSave()
+    }
+
+    /// 执行实际的保存操作
+    private func performSave() {
         do {
             let data = try JSONEncoder().encode(Array(tasks.values))
             try data.write(to: persistenceURL)
+            logger.debug("Tasks saved successfully")
         } catch {
             logger.error("Failed to save tasks: \(error)")
         }
@@ -140,6 +245,7 @@ public class HubDownloadManager: NSObject, @unchecked Sendable {
     private func bindControlHandler(for task: HubDownloadTask) {
         task.controlHandler = { [weak self, weak task] action in
             guard let self = self, let task = task else { return }
+            
             switch action {
             case .resume:
                 self.resumeTask(url: task.url)
@@ -196,7 +302,7 @@ public class HubDownloadManager: NSObject, @unchecked Sendable {
         )
         let destination = destinationDir.appendingPathComponent(fileName)
         
-        return try queue.sync {
+        return queue.sync {
             if let existingTask = tasks[downloadURL.absoluteString] {
                 // 如果任务正在运行且确实关联了 session task
                 if existingTask.status == .running,
@@ -210,21 +316,21 @@ public class HubDownloadManager: NSObject, @unchecked Sendable {
                     taskIdentifiers[urlSessionTask.taskIdentifier] = downloadURL.absoluteString
                     urlSessionTask.resume()
                     existingTask.status = .running
-                    saveTasks()
+                    saveTasksImmediately()
                     return existingTask
                 }
             }
-            
+
             let task = HubDownloadTask(url: downloadURL, destination: destination, repoId: repo, fileName: fileName)
             bindControlHandler(for: task)
             let urlSessionTask = session.downloadTask(with: downloadURL)
             task.task = urlSessionTask
             tasks[downloadURL.absoluteString] = task
             taskIdentifiers[urlSessionTask.taskIdentifier] = downloadURL.absoluteString
-            
+
             urlSessionTask.resume()
             task.status = .running
-            saveTasks()
+            saveTasksImmediately()
             return task
         }
     }
@@ -246,11 +352,27 @@ public class HubDownloadManager: NSObject, @unchecked Sendable {
     public func pauseTask(url: URL) {
         queue.async {
             guard let task = self.tasks[url.absoluteString] else { return }
-            task.suspend()
-            self.saveTasks()
+            
+            if let downloadTask = task.task {
+                downloadTask.cancel(byProducingResumeData: { resumeData in
+                    self.queue.async {
+                        if let resumeData = resumeData {
+                            task.resumeData = resumeData
+                        }
+                        task.status = .suspended
+                        self.saveTasksImmediately()
+                        // 确保通知 UI 状态变化
+                        task.stateChangeHandler?()
+                    }
+                })
+            } else {
+                task.status = .suspended
+                self.saveTasksImmediately()
+                task.stateChangeHandler?()
+            }
         }
     }
-    
+
     public func resumeTask(url: URL) {
         queue.async {
             guard let task = self.tasks[url.absoluteString] else { return }
@@ -267,16 +389,72 @@ public class HubDownloadManager: NSObject, @unchecked Sendable {
                 urlSessionTask.resume()
                 task.status = .running
             }
-            self.saveTasks()
+            self.saveTasksImmediately()
+            task.stateChangeHandler?()
         }
     }
-    
+
     public func cancelTask(url: URL) {
         queue.async {
             guard let task = self.tasks[url.absoluteString] else { return }
+
+            // 取消正在进行的重试
+            self.retryWorkItems[url.absoluteString]?.cancel()
+            self.retryWorkItems.removeValue(forKey: url.absoluteString)
+
             task.cancel()
             self.tasks.removeValue(forKey: url.absoluteString)
-            self.saveTasks()
+            self.saveTasksImmediately()
+            task.stateChangeHandler?()
         }
+    }
+
+    /// 判断错误是否可重试
+    private func isRetryableError(_ error: NSError) -> Bool {
+        // 网络相关错误通常可重试
+        if error.domain == NSURLErrorDomain {
+            switch error.code {
+            case NSURLErrorTimedOut,                    // 超时
+                 NSURLErrorCannotConnectToHost,         // 无法连接主机
+                 NSURLErrorNetworkConnectionLost,        // 网络连接丢失
+                 NSURLErrorNotConnectedToInternet,       // 无网络连接
+                 NSURLErrorInternationalRoamingOff,      // 漫游关闭
+                 NSURLErrorCallIsActive,                 // 电话占用
+                 NSURLErrorDataNotAllowed,               // 数据不允许（如蜂窝网络限制）
+                 NSURLErrorRequestBodyStreamExhausted:   // 请求体流耗尽
+                return true
+            default:
+                return false
+            }
+        }
+        return false
+    }
+
+    /// 重试任务
+    private func retryTask(urlString: String) {
+        guard let task = tasks[urlString] else { return }
+
+        // 清理重试任务引用
+        retryWorkItems.removeValue(forKey: urlString)
+
+        // 尝试使用恢复数据或重新下载
+        if let resumeData = task.resumeData {
+            let urlSessionTask = session.session.downloadTask(withResumeData: resumeData)
+            task.task = urlSessionTask
+            taskIdentifiers[urlSessionTask.taskIdentifier] = urlString
+            urlSessionTask.resume()
+            task.status = .running
+            logger.info("Retrying task \(task.fileName) with resume data")
+        } else {
+            let urlSessionTask = session.downloadTask(with: task.url)
+            task.task = urlSessionTask
+            taskIdentifiers[urlSessionTask.taskIdentifier] = urlString
+            urlSessionTask.resume()
+            task.status = .running
+            logger.info("Retrying task \(task.fileName) from scratch")
+        }
+
+        saveTasksImmediately()
+        task.stateChangeHandler?()
     }
 }

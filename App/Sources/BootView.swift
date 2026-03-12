@@ -5,12 +5,33 @@ struct BootView: View {
     @StateObject private var managerWrapper = HubDownloadManagerWrapper.shared
     @State private var repoId: String = "deepseek-ai/DeepSeek-R1-Distill-Qwen-7B"
     @State private var fileName: String = "config.json"
-    
+
     var body: some View {
         VStack(spacing: 20) {
             Text("SwiftHubDownload Demo")
                 .font(.title)
                 .padding(.top)
+
+            // 显示错误信息（如果有）
+            if let errorMessage = managerWrapper.errorMessage {
+                HStack {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .foregroundColor(.red)
+                    Text(errorMessage)
+                        .font(.caption)
+                        .foregroundColor(.red)
+                    Spacer()
+                    Button("清除") {
+                        managerWrapper.clearError()
+                    }
+                    .font(.caption)
+                }
+                .padding(.horizontal)
+                .padding(.vertical, 8)
+                .background(Color.red.opacity(0.1))
+                .cornerRadius(8)
+                .padding(.horizontal)
+            }
             
             VStack(alignment: .leading, spacing: 10) {
                 HStack {

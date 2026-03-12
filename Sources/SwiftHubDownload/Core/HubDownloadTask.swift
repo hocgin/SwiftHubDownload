@@ -26,15 +26,20 @@ public protocol HubDownloadTaskProtocol: AnyObject {
 }
 
 /// 模型下载任务
+/// 支持断点续传、状态恢复、进度追踪等功能
 public class HubDownloadTask: HubDownloadTaskProtocol, @unchecked Sendable, Codable {
     public let url: URL
     public let destination: URL
     public let fileName: String
     public let repoId: String
-    
+
     public internal(set) var status: HubDownloadStatus = .waiting
     public var totalUnitCount: Int64 = 0
     public var completedUnitCount: Int64 = 0
+
+    // 重试相关
+    internal var retryCount: Int = 0
+    internal var lastError: Error?
     
     public var progress: Progress {
         let p = Progress(totalUnitCount: totalUnitCount)
@@ -47,9 +52,10 @@ public class HubDownloadTask: HubDownloadTaskProtocol, @unchecked Sendable, Coda
     public var completionHandler: ((HubDownloadTask) -> Void)?
     
     // 内部控制回调
-    internal var controlHandler: ((ControlAction) -> Void)?
+    public var controlHandler: ((ControlAction) -> Void)?
+    public var stateChangeHandler: (() -> Void)?
     
-    internal enum ControlAction {
+    public enum ControlAction {
         case resume
         case suspend
         case cancel
@@ -59,7 +65,7 @@ public class HubDownloadTask: HubDownloadTaskProtocol, @unchecked Sendable, Coda
     internal var resumeData: Data?
     
     enum CodingKeys: String, CodingKey {
-        case url, destination, fileName, repoId, status, totalUnitCount, completedUnitCount, resumeData
+        case url, destination, fileName, repoId, status, totalUnitCount, completedUnitCount, resumeData, retryCount
     }
     
     public init(url: URL, destination: URL, repoId: String, fileName: String? = nil) {
@@ -75,11 +81,13 @@ public class HubDownloadTask: HubDownloadTaskProtocol, @unchecked Sendable, Coda
     
     public func suspend() {
         // 状态更新由 Manager 处理
+        // task?.suspend() // Manager 会处理
         controlHandler?(.suspend)
     }
     
     public func cancel() {
         // 状态更新由 Manager 处理
+        // task?.cancel() // Manager 会处理
         controlHandler?(.cancel)
     }
     

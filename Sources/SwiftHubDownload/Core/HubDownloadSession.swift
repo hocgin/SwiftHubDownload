@@ -2,23 +2,60 @@ import Foundation
 import OSLog
 
 /// 封装 URLSession 并处理代理
+/// 提供下载任务的会话管理和回调转发
 public final class HubDownloadSession: NSObject, @unchecked Sendable {
     private let logger = Logger(subsystem: "com.swifthubdownload", category: "Session")
     public let configuration: URLSessionConfiguration
     public private(set) var session: URLSession!
-    
+
     // 代理回调转发
     internal var didFinishDownloadingHandler: ((URLSession, URLSessionDownloadTask, URL) -> Void)?
     internal var didWriteDataHandler: ((URLSession, URLSessionDownloadTask, Int64, Int64, Int64) -> Void)?
-    internal var didCompleteWithErrorHandler: ((URLSession, URLSessionTask, Error?) -> Void)?
-    internal var backgroundCompletionHandler: (() -> Void)?
-    
+    internal var didCompleteHandler: ((URLSession, URLSessionTask, Error?) -> Void)?
+
+    // 暴露给外部（如 AppDelegate）设置的后台完成回调
+    public var backgroundCompletionHandler: (() -> Void)?
+
+    /// 初始化下载会话
+    /// - Parameters:
+    ///   - identifier: 后台会话标识符
+    ///   - isBackground: 是否为后台会话
     public init(identifier: String? = nil, isBackground: Bool = true) {
+        // 创建配置
+        let config: URLSessionConfiguration
         if isBackground, let identifier = identifier {
-            self.configuration = URLSessionConfiguration.background(withIdentifier: identifier)
+            config = URLSessionConfiguration.background(withIdentifier: identifier)
         } else {
-            self.configuration = URLSessionConfiguration.default
+            config = URLSessionConfiguration.default
         }
+
+        // 配置会话参数
+        // 请求超时时间（秒）
+        config.timeoutIntervalForRequest = 60
+
+        // 资源超时时间（秒）- 24小时，适用于大文件下载
+        config.timeoutIntervalForResource = 86400
+
+        // 等待网络连接
+        config.waitsForConnectivity = true
+
+        // 每个主机的最大并发连接数
+        config.httpMaximumConnectionsPerHost = 4
+
+        // 允许蜂窝网络下载
+        config.allowsCellularAccess = true
+
+        // 禁用请求缓存，使用 ETag/Last-Modified
+        config.urlCache = nil
+        config.requestCachePolicy = .reloadIgnoringLocalCacheData
+
+        // 后台会话额外配置
+        if config.identifier != nil {
+            // 后台会话共享
+            config.sharedContainerIdentifier = "group.com.swifthubdownload"
+        }
+
+        self.configuration = config
         super.init()
         self.session = URLSession(configuration: configuration, delegate: self, delegateQueue: nil)
     }
@@ -44,14 +81,14 @@ extension HubDownloadSession: URLSessionDownloadDelegate {
         } else {
             logger.info("Task completed successfully")
         }
-        didCompleteWithErrorHandler?(session, task, error)
+        didCompleteHandler?(session, task, error)
     }
     
     public func urlSessionDidFinishEvents(forBackgroundURLSession session: URLSession) {
         logger.info("Background session finished events")
         DispatchQueue.main.async {
-            // 这里应该调用 App Delegate 的 completionHandler，但在 Framework 内部我们无法直接获取
-            // 实际上这个通常由使用方处理，或者通过通知/回调暴露出去
+            self.backgroundCompletionHandler?()
+            self.backgroundCompletionHandler = nil
         }
     }
 }

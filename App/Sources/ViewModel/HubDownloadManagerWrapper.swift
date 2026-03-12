@@ -1,82 +1,164 @@
 import Foundation
 import Combine
 import SwiftHubDownload
+import OSLog
 
+let wrapperLogger = Logger(subsystem: "com.swifthubdownload", category: "Wrapper")
+
+/// HubDownloadManager 的 SwiftUI 包装器
+/// 使用 MainActor 确保线程安全
+@MainActor
 class HubDownloadManagerWrapper: ObservableObject {
-    nonisolated(unsafe) static let shared = HubDownloadManagerWrapper()
-    
+    static let shared = HubDownloadManagerWrapper()
+
     private let manager: HubDownloadManager
     @Published var tasks: [DownloadTaskViewModel] = []
+    @Published var errorMessage: String?
+
+    // 存储活跃的下载任务，用于取消
+    private var activeDownloadTasks: [String: Task<Void, Never>] = [:]
     
-    init() {
+    private init() {
         // 使用 hf-mirror.com 加速
         self.manager = HubDownloadManager(isBackground: true, endpoint: "https://hf-mirror.com")
-        
+
         // 加载已有任务
         self.tasks = self.manager.allTasks.map { DownloadTaskViewModel(task: $0) }
     }
-    
+
+    /// 下载单个文件
+    /// - Parameters:
+    ///   - repo: 仓库 ID，如 "deepseek-ai/DeepSeek-R1-Distill-Qwen-7B"
+    ///   - fileName: 文件名
     func download(repo: String, fileName: String) {
-        Task {
-            guard let downloadDir = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first?.appendingPathComponent("HubDownloads") else { return }
-            try? FileManager.default.createDirectory(at: downloadDir, withIntermediateDirectories: true)
-            
+        let taskKey = "\(repo)/\(fileName)"
+
+        // 取消之前的任务（如果有）
+        activeDownloadTasks[taskKey]?.cancel()
+
+        let downloadTask = Task { @MainActor in
+            guard let downloadDir = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first?.appendingPathComponent("HubDownloads") else {
+                errorMessage = "无法获取文档目录"
+                return
+ }
+
             do {
-                let task = try await manager.download(repo: repo, fileName: fileName, to: downloadDir)
-                await MainActor.run {
-                    let viewModel = DownloadTaskViewModel(task: task)
+                try FileManager.default.createDirectory(at: downloadDir, withIntermediateDirectories: true)
+                let hubTask = try await manager.download(repo: repo, fileName: fileName, to: downloadDir)
+
+                // 检查任务是否已取消
+                guard !Task.isCancelled else {
+                    wrapperLogger.info("Download task was cancelled: \(taskKey)")
+                    return
+                }
+
+                // 检查是否已存在相同任务
+                if !tasks.contains(where: { $0.task.url == hubTask.url }) {
+                    let viewModel = DownloadTaskViewModel(task: hubTask)
                     self.tasks.append(viewModel)
                 }
             } catch {
-                print("Failed to start download: \(error)")
+                wrapperLogger.error("Failed to start download: \(error.localizedDescription)")
+                errorMessage = "下载失败: \(error.localizedDescription)"
             }
+
+            // 清理完成的任务
+            activeDownloadTasks.removeValue(forKey: taskKey)
         }
+
+        activeDownloadTasks[taskKey] = downloadTask
     }
     
+    /// 下载整个仓库快照
+    /// - Parameter repo: 仓库 ID
     func downloadSnapshot(repo: String) {
-        Task {
-            guard let downloadDir = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first?.appendingPathComponent("HubDownloads") else { return }
-            try? FileManager.default.createDirectory(at: downloadDir, withIntermediateDirectories: true)
-            
+        let taskKey = "\(repo)/snapshot"
+
+        // 取消之前的任务（如果有）
+        activeDownloadTasks[taskKey]?.cancel()
+
+        let downloadTask = Task { @MainActor in
+            guard let downloadDir = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first?.appendingPathComponent("HubDownloads") else {
+                errorMessage = "无法获取文档目录"
+                return
+            }
+
             do {
-                let tasks = try await manager.downloadSnapshot(repo: repo, to: downloadDir)
-                await MainActor.run {
-                    for task in tasks {
-                        let viewModel = DownloadTaskViewModel(task: task)
+                try FileManager.default.createDirectory(at: downloadDir, withIntermediateDirectories: true)
+                let hubTasks = try await manager.downloadSnapshot(repo: repo, to: downloadDir)
+
+                // 检查任务是否已取消
+                guard !Task.isCancelled else {
+                    wrapperLogger.info("Snapshot download was cancelled: \(taskKey)")
+                    return
+                }
+
+                // 添加新任务（去重）
+                for hubTask in hubTasks {
+                    if !tasks.contains(where: { $0.task.url == hubTask.url }) {
+                        let viewModel = DownloadTaskViewModel(task: hubTask)
                         self.tasks.append(viewModel)
                     }
                 }
             } catch {
-                print("Failed to start snapshot download: \(error)")
+                wrapperLogger.error("Failed to start snapshot download: \(error.localizedDescription)")
+                errorMessage = "快照下载失败: \(error.localizedDescription)"
             }
+
+            // 清理完成的任务
+            activeDownloadTasks.removeValue(forKey: taskKey)
         }
+
+        activeDownloadTasks[taskKey] = downloadTask
+    }
+
+    /// 取消所有进行中的下载
+    func cancelAllDownloads() {
+        activeDownloadTasks.values.forEach { $0.cancel() }
+        activeDownloadTasks.removeAll()
+    }
+
+    /// 清除错误消息
+    func clearError() {
+        errorMessage = nil
     }
 }
 
+/// 下载任务的 ViewModel
+/// 使用 @MainActor 确保所有 UI 更新在主线程
+@MainActor
 class DownloadTaskViewModel: ObservableObject, Identifiable {
     let id: UUID = UUID()
     let task: HubDownloadTask
-    
+
     @Published var progress: Double = 0.0
     @Published var status: HubDownloadStatus = .waiting
     @Published var completedUnitCount: Int64 = 0
     @Published var totalUnitCount: Int64 = 0
-    
+
     init(task: HubDownloadTask) {
         self.task = task
         self.status = task.status
         self.completedUnitCount = task.completedUnitCount
         self.totalUnitCount = task.totalUnitCount
-        
-        task.progressHandler = { [weak self] task in
-            DispatchQueue.main.async {
+
+        // 使用 [weak self, weak task] 避免循环引用
+        task.progressHandler = { [weak self, weak task] task in
+            Task { @MainActor in
                 self?.update(from: task)
             }
         }
-        
-        task.completionHandler = { [weak self] task in
-            DispatchQueue.main.async {
+
+        task.completionHandler = { [weak self, weak task] task in
+            Task { @MainActor in
                 self?.update(from: task)
+            }
+        }
+
+        task.stateChangeHandler = { [weak self, weak task] in
+            Task { @MainActor in
+                guard let self = self, let task = task else { return }
+                self.update(from: task)
             }
         }
     }
@@ -90,18 +172,21 @@ class DownloadTaskViewModel: ObservableObject, Identifiable {
         }
     }
     
+    /// 暂停下载任务
     func pause() {
         task.suspend()
-        status = .suspended
+        // 状态由回调更新，无需手动设置
     }
-    
+
+    /// 恢复下载任务
     func resume() {
         task.resume()
-        status = .running
+        // 状态由回调更新，无需手动设置
     }
-    
+
+    /// 取消下载任务
     func cancel() {
         task.cancel()
-        status = .canceled
+        // 状态由回调更新，无需手动设置
     }
 }
