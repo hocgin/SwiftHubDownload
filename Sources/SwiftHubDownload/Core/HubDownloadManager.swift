@@ -73,28 +73,33 @@ public class HubDownloadManager: NSObject, @unchecked Sendable {
         
         session.didFinishDownloadingHandler = { [weak self] _, downloadTask, location in
             guard let self = self else { return }
-            
-            self.queue.async {
+
+            // 立即同步处理文件操作，避免临时文件被删除
+            // 注意：这里不能使用 queue.async/sync，因为文件必须在当前回调中处理
+
+            // 获取任务信息
+            let taskInfo: (task: HubDownloadTask, urlString: String)? = self.queue.sync {
                 guard let urlString = self.taskIdentifiers[downloadTask.taskIdentifier],
-                      let task = self.tasks[urlString] else { return }
-                
-                do {
-                    if FileManager.default.fileExists(atPath: task.destination.path) {
-                        try FileManager.default.removeItem(at: task.destination)
-                    }
-                    try FileManager.default.createDirectory(at: task.destination.deletingLastPathComponent(), withIntermediateDirectories: true)
-                    try FileManager.default.moveItem(at: location, to: task.destination)
+                      let task = self.tasks[urlString] else { return nil }
+                return (task, urlString)
+            }
+
+            guard let (task, _) = taskInfo else { return }
+
+            // 立即处理文件（同步）
+            let success = self.processDownloadedFile(task: task, location: location)
+
+            // 然后异步更新状态
+            self.queue.async {
+                if success {
                     task.status = .completed
-                    task.completionHandler?(task)
-                    self.saveTasksImmediately()
-                    task.stateChangeHandler?()
-                } catch {
-                    logger.warning("didFinishDownloadingHandler error = \(error)")
+                } else {
                     task.status = .failed
-                    task.completionHandler?(task)
-                    self.saveTasksImmediately()
-                    task.stateChangeHandler?()
+                    task.resumeData = nil // 允许重试
                 }
+                task.completionHandler?(task)
+                self.saveTasksImmediately()
+                task.stateChangeHandler?()
             }
         }
         
@@ -245,7 +250,7 @@ public class HubDownloadManager: NSObject, @unchecked Sendable {
     private func bindControlHandler(for task: HubDownloadTask) {
         task.controlHandler = { [weak self, weak task] action in
             guard let self = self, let task = task else { return }
-            
+
             switch action {
             case .resume:
                 self.resumeTask(url: task.url)
@@ -256,7 +261,49 @@ public class HubDownloadManager: NSObject, @unchecked Sendable {
             }
         }
     }
-    
+
+    /// 立即处理下载的文件（同步）
+    /// 必须在 didFinishDownloadingTo 回调中同步调用
+    /// - Returns: 是否成功处理文件
+    private func processDownloadedFile(task: HubDownloadTask, location: URL) -> Bool {
+        logger.info("Processing downloaded file, location: \(location.path)")
+
+        // 首先检查临时文件是否存在
+        var isDirectory: ObjCBool = false
+        guard FileManager.default.fileExists(atPath: location.path, isDirectory: &isDirectory) else {
+            logger.error("Temporary download file does not exist: \(location.path)")
+            logger.error("File was already deleted by the system before we could process it")
+            return false
+        }
+
+        do {
+            let destinationDir = task.destination.deletingLastPathComponent()
+
+            // 确保目标目录存在
+            if !FileManager.default.fileExists(atPath: destinationDir.path) {
+                try FileManager.default.createDirectory(at: destinationDir, withIntermediateDirectories: true, attributes: nil)
+                logger.debug("Created destination directory: \(destinationDir.path)")
+            }
+
+            // 如果目标文件已存在，先删除
+            if FileManager.default.fileExists(atPath: task.destination.path) {
+                try FileManager.default.removeItem(at: task.destination)
+                logger.debug("Removed existing file: \(task.destination.path)")
+            }
+
+            // 尝试移动文件
+            try FileManager.default.moveItem(at: location, to: task.destination)
+            logger.info("Successfully moved file to: \(task.destination.path)")
+            return true
+
+        } catch {
+            logger.error("Failed to move downloaded file: \(error.localizedDescription)")
+            logger.error("Source: \(location.path)")
+            logger.error("Destination: \(task.destination.path)")
+            return false
+        }
+    }
+
     private func loadTasks() {
         guard FileManager.default.fileExists(atPath: persistenceURL.path) else { return }
         do {
@@ -294,6 +341,12 @@ public class HubDownloadManager: NSObject, @unchecked Sendable {
     }
     
     /// 下载 Hugging Face 模型文件
+    /// - Parameters:
+    ///   - repo: 仓库 ID
+    ///   - revision: 分支/版本，默认为 "main"
+    ///   - fileName: 文件名
+    ///   - destinationDir: 目标目录
+    /// - Returns: 下载任务
     public func download(repo: String, revision: String = "main", fileName: String, to destinationDir: URL) async throws -> HubDownloadTask {
         let downloadURL = getDownloadURL(
             repo: repo,
@@ -301,24 +354,29 @@ public class HubDownloadManager: NSObject, @unchecked Sendable {
             revision: revision
         )
         let destination = destinationDir.appendingPathComponent(fileName)
-        
+
         return queue.sync {
             if let existingTask = tasks[downloadURL.absoluteString] {
                 // 如果任务正在运行且确实关联了 session task
                 if existingTask.status == .running,
                    let urlTask = existingTask.task,
                    urlTask.state == .running {
+                    logger.debug("Task already running: \(fileName)")
                     return existingTask
                 }
-                if let resumeData = existingTask.resumeData {
+                // 如果有恢复数据且任务未失败，使用恢复数据继续下载
+                if let resumeData = existingTask.resumeData, existingTask.status != .failed {
                     let urlSessionTask = session.session.downloadTask(withResumeData: resumeData)
                     existingTask.task = urlSessionTask
                     taskIdentifiers[urlSessionTask.taskIdentifier] = downloadURL.absoluteString
                     urlSessionTask.resume()
                     existingTask.status = .running
                     saveTasksImmediately()
+                    logger.info("Resuming download: \(fileName)")
                     return existingTask
                 }
+                // 如果任务已完成、失败或取消，重新创建任务进行下载
+                logger.info("Creating new download task for: \(fileName), previous status: \(existingTask.status.rawValue)")
             }
 
             let task = HubDownloadTask(url: downloadURL, destination: destination, repoId: repo, fileName: fileName)
@@ -331,6 +389,7 @@ public class HubDownloadManager: NSObject, @unchecked Sendable {
             urlSessionTask.resume()
             task.status = .running
             saveTasksImmediately()
+            logger.info("Started new download: \(fileName)")
             return task
         }
     }

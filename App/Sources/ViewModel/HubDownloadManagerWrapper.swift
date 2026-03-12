@@ -20,7 +20,9 @@ class HubDownloadManagerWrapper: ObservableObject {
     
     private init() {
         // 使用 hf-mirror.com 加速
-        self.manager = HubDownloadManager(isBackground: true, endpoint: "https://hf-mirror.com")
+        // 注意：禁用后台下载以避免 iOS 模拟器中的跨容器文件访问问题
+        // 如果需要后台下载，需要在 AppDelegate 中实现 handleEventsForBackgroundURLSession
+        self.manager = HubDownloadManager(isBackground: false, endpoint: "https://hf-mirror.com")
 
         // 加载已有任务
         self.tasks = self.manager.allTasks.map { DownloadTaskViewModel(task: $0) }
@@ -162,31 +164,62 @@ class DownloadTaskViewModel: ObservableObject, Identifiable {
             }
         }
     }
-    
+
+    /// 暂停下载任务
+    func pause() {
+        // 乐观更新：立即更新 UI 状态，提供即时反馈
+        status = .suspended
+        task.suspend()
+        // 最终状态由回调确认，防止状态不一致
+    }
+
+    /// 恢复下载任务
+    func resume() {
+        // 对于失败或取消的任务，使用 controlHandler 触发重新下载
+        if task.status == .failed || task.status == .canceled {
+            // 乐观更新：立即更新 UI 状态，提供即时反馈
+            status = .running
+            // 清除可能存在的恢复数据，强制重新下载
+            task.controlHandler?(.resume)
+        } else {
+            // 对于暂停的任务，正常恢复
+            status = .running
+            task.resume()
+        }
+    }
+
+    /// 取消下载任务
+    func cancel() {
+        // 乐观更新：立即更新 UI 状态，提供即时反馈
+        let originalStatus = status
+        status = .canceled
+        task.cancel()
+
+        // 如果取消失败（比如任务已经完成），恢复原状态
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in
+            if self?.status == .canceled && self?.task.status != .canceled {
+                self?.status = originalStatus
+            }
+        }
+    }
+
+    /// 重试失败的任务
+    func retry() {
+        guard task.status == .failed || task.status == .canceled else { return }
+        status = .running
+        task.resume()
+    }
+
+    /// 处理状态更新（来自底层任务）
     func update(from task: HubDownloadTask) {
-        self.status = task.status
+        // 只有当状态真正改变时才更新（避免覆盖乐观更新）
+        if task.status != self.status {
+            self.status = task.status
+        }
         self.completedUnitCount = task.completedUnitCount
         self.totalUnitCount = task.totalUnitCount
         if task.totalUnitCount > 0 {
             self.progress = Double(task.completedUnitCount) / Double(task.totalUnitCount)
         }
-    }
-    
-    /// 暂停下载任务
-    func pause() {
-        task.suspend()
-        // 状态由回调更新，无需手动设置
-    }
-
-    /// 恢复下载任务
-    func resume() {
-        task.resume()
-        // 状态由回调更新，无需手动设置
-    }
-
-    /// 取消下载任务
-    func cancel() {
-        task.cancel()
-        // 状态由回调更新，无需手动设置
     }
 }

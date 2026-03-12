@@ -93,19 +93,26 @@ struct DownloadTaskRow: View {
                     .foregroundColor(.secondary)
                 
                 Spacer()
-                
+
                 if viewModel.status == .running {
                     Button(action: { viewModel.pause() }) {
                         Image(systemName: "pause.circle.fill")
                             .font(.title2)
                     }
-                } else if viewModel.status == .suspended || viewModel.status == .failed || viewModel.status == .waiting {
+                } else if viewModel.status == .suspended || viewModel.status == .waiting {
                     Button(action: { viewModel.resume() }) {
                         Image(systemName: "play.circle.fill")
                             .font(.title2)
                     }
+                } else if viewModel.status == .failed || viewModel.status == .canceled {
+                    // 失败或取消的任务显示重试按钮
+                    Button(action: { viewModel.resume() }) {
+                        Image(systemName: "arrow.clockwise.circle.fill")
+                            .foregroundColor(.orange)
+                            .font(.title2)
+                    }
                 }
-                
+
                 Button(action: { viewModel.cancel() }) {
                     Image(systemName: "xmark.circle.fill")
                         .foregroundColor(.red)
